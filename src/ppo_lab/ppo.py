@@ -1,17 +1,25 @@
-"""PPO configuration, masked categorical policy math, and GAE.
+"""PPO configuration, masked categorical policy math, GAE, and updates.
 
 The policy head emits one logit per action slot ``[B, A]`` plus a boolean
 action mask; illegal slots must never be sampled and must contribute nothing to
 the entropy. :func:`compute_gae` turns a ``[T, N]`` reward/value rollout into
 advantages and returns, honouring terminal and truncation bootstraps per env.
+:class:`PPOTrainer` consumes a :class:`Rollout` of flattened transitions and
+runs clipped-surrogate minibatch updates over the current policy.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
+
+from ppo_lab.featurize import TokenBatch, index_token_batch, to_device
+
+if TYPE_CHECKING:
+    from ppo_lab.model import PolicyValue
 
 
 @dataclass(frozen=True)
@@ -140,3 +148,138 @@ def compute_gae(
 
     returns = (advantages + values).astype(np.float32)
     return advantages, returns
+
+
+@dataclass
+class Rollout:
+    """Flattened transitions collected under one fixed policy.
+
+    Every per-transition tensor has the same leading batch dimension ``B``;
+    ``log_probs`` and ``values`` are the behaviour-policy estimates that the
+    PPO ratio and value targets are measured against.
+    """
+
+    features: TokenBatch
+    masks: torch.Tensor
+    actions: torch.Tensor
+    log_probs: torch.Tensor
+    values: torch.Tensor
+    advantages: torch.Tensor
+    returns: torch.Tensor
+
+
+class PPOTrainer:
+    """Clipped-surrogate PPO update over a :class:`Rollout`."""
+
+    def __init__(
+        self,
+        model: PolicyValue,
+        optimizer: torch.optim.Optimizer,
+        cfg: PPOConfig,
+    ):
+        self.model = model
+        self.optimizer = optimizer
+        self.cfg = cfg
+
+    def _explained_variance(self, rollout: Rollout) -> float:
+        """Share of return variance explained by the old value estimates."""
+        returns = rollout.returns.detach().float()
+        old_values = rollout.values.detach().float()
+        if returns.numel() == 0:
+            return 0.0
+        variance = returns.var(unbiased=False)
+        if not bool(torch.isfinite(variance)) or float(variance) <= 1e-8:
+            return 0.0
+        explained = 1.0 - (returns - old_values).var(unbiased=False) / variance
+        explained = float(explained)
+        return explained if np.isfinite(explained) else 0.0
+
+    def update(self, rollout: Rollout, device: torch.device) -> dict[str, float]:
+        """Run ``cfg.epochs`` passes of minibatch PPO and return metrics."""
+        cfg = self.cfg
+        n = rollout.actions.shape[0]
+        if n == 0:
+            raise ValueError("rollout contains no transitions")
+
+        totals = {
+            "policy_loss": 0.0,
+            "value_loss": 0.0,
+            "entropy": 0.0,
+            "approx_kl": 0.0,
+            "clip_frac": 0.0,
+        }
+        updates = 0
+        epochs_run = 0
+
+        for _ in range(cfg.epochs):
+            permutation = torch.randperm(n)
+            epoch_kl = 0.0
+            epoch_batches = 0
+            for start in range(0, n, cfg.minibatch_size):
+                idx = permutation[start : start + cfg.minibatch_size]
+                features = to_device(index_token_batch(rollout.features, idx), device)
+                masks = rollout.masks[idx].to(device)
+                actions = rollout.actions[idx].to(device)
+                old_log_probs = rollout.log_probs[idx].to(device)
+                old_values = rollout.values[idx].to(device)
+                advantages = rollout.advantages[idx].to(device)
+                returns = rollout.returns[idx].to(device)
+
+                logits, values = self.model(features, masks)
+                log_probs_all = logits.log_softmax(dim=-1)
+                # Illegal slots are -inf; zero them before the gather so an
+                # (impossible) illegal action cannot poison the loss with NaN.
+                safe_log_probs = torch.where(
+                    masks, log_probs_all, torch.zeros_like(log_probs_all)
+                )
+                log_probs = safe_log_probs.gather(1, actions[:, None]).squeeze(1)
+
+                advantages = (advantages - advantages.mean()) / (
+                    advantages.std() + 1e-8
+                )
+                ratio = (log_probs - old_log_probs).exp()
+                surrogate = torch.min(
+                    ratio * advantages,
+                    ratio.clamp(1.0 - cfg.clip, 1.0 + cfg.clip) * advantages,
+                )
+                policy_loss = -surrogate.mean()
+                value_loss = 0.5 * ((values - returns) ** 2).mean()
+                entropy = masked_entropy(logits, masks).mean()
+                loss = (
+                    policy_loss
+                    + cfg.value_coef * value_loss
+                    - cfg.entropy_coef * entropy
+                )
+
+                approx_kl = ((ratio - 1.0) - torch.log(ratio)).mean()
+                clip_frac = ((ratio - 1.0).abs() > cfg.clip).float().mean()
+
+                self.optimizer.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(
+                    self.model.parameters(), cfg.max_grad_norm
+                )
+                self.optimizer.step()
+
+                with torch.no_grad():
+                    totals["policy_loss"] += float(policy_loss)
+                    totals["value_loss"] += float(value_loss)
+                    totals["entropy"] += float(entropy)
+                    totals["approx_kl"] += float(approx_kl)
+                    totals["clip_frac"] += float(clip_frac)
+                    epoch_kl += float(approx_kl)
+                    updates += 1
+                    epoch_batches += 1
+
+            epochs_run += 1
+            if (
+                cfg.max_kl is not None
+                and epoch_batches > 0
+                and epoch_kl / epoch_batches > cfg.max_kl
+            ):
+                break
+
+        metrics = {name: total / updates for name, total in totals.items()}
+        metrics["explained_variance"] = self._explained_variance(rollout)
+        metrics["epochs_run"] = float(epochs_run)
+        return metrics
