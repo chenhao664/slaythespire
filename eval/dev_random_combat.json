@@ -1,0 +1,20 @@
+{
+  "episodes": 200,
+  "n": 200,
+  "wins": 111,
+  "win_rate": 0.555,
+  "wilson_low": 0.4857317563236392,
+  "wilson_high": 0.6221951830253456,
+  "mean_steps": 16.705,
+  "mode": "random",
+  "config": {
+    "num_envs": 16,
+    "num_threads": null,
+    "seed": 900001,
+    "episode": "combat",
+    "ascension": 10,
+    "sampler": "act1_starter_strong",
+    "decision_cap": 6000,
+    "turn_cap": 200
+  }
+}
