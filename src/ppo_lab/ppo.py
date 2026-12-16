@@ -234,8 +234,11 @@ class PPOTrainer:
                 )
                 log_probs = safe_log_probs.gather(1, actions[:, None]).squeeze(1)
 
+                # Population (zero-correction) std stays finite for a
+                # single-transition minibatch, where the unbiased estimate
+                # has zero degrees of freedom and would yield NaN.
                 advantages = (advantages - advantages.mean()) / (
-                    advantages.std() + 1e-8
+                    advantages.std(unbiased=False) + 1e-8
                 )
                 ratio = (log_probs - old_log_probs).exp()
                 surrogate = torch.min(
