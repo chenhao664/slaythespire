@@ -1,0 +1,8 @@
+.venv/
+vendor/
+.tmp/
+runs/
+.worktrees/
+.superpowers/
+__pycache__/
+*.pyc
