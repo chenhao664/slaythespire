@@ -93,6 +93,30 @@ class TestTrainCLI(unittest.TestCase):
             self.assertEqual(getattr(cfg, name), value, name)
 
 
+class TestTrainFiniteChecks(unittest.TestCase):
+    def test_non_finite_metrics_raise(self):
+        from ppo_lab.train import _require_finite
+
+        _require_finite({"policy_loss": 0.1, "entropy": 0.0}, "PPO update metrics")
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(RuntimeError) as caught:
+                _require_finite(
+                    {"value_loss": 0.0, "entropy": bad}, "PPO update metrics"
+                )
+            self.assertIn("entropy", str(caught.exception))
+
+    def test_non_finite_parameters_raise(self):
+        from ppo_lab.train import _require_finite_parameters
+
+        module = torch.nn.Linear(1, 1)
+        _require_finite_parameters(module)
+        with torch.no_grad():
+            module.weight.fill_(float("nan"))
+        with self.assertRaises(RuntimeError) as caught:
+            _require_finite_parameters(module)
+        self.assertIn("weight", str(caught.exception))
+
+
 @unittest.skipIf(sts_env is None, "sts_env not installed")
 class TestTrainSmoke(unittest.TestCase):
     def test_one_update_and_checkpoint(self):
@@ -126,6 +150,35 @@ class TestTrainSmoke(unittest.TestCase):
                 self.assertIn(k, record)
             self.assertEqual(metrics["update"], 1)
             self.assertEqual(record, metrics)
+
+    def test_train_raises_on_non_finite_update_metric(self):
+        from unittest.mock import patch
+
+        from ppo_lab.ppo import PPOTrainer
+
+        with _tempdir() as d:
+            cfg = TrainConfig(
+                run_name="nan", run_dir=d, seed=0, device="cpu", num_envs=1,
+                rollout_steps=1, updates=1, minibatch_size=1, epochs=1,
+                episode="combat", sampler="act1_starter_strong", ascension=10,
+                eval_every=0, save_every=0,
+            )
+            with patch.object(
+                PPOTrainer,
+                "update",
+                return_value={
+                    "policy_loss": float("nan"),
+                    "value_loss": 0.0,
+                    "entropy": 0.0,
+                },
+            ):
+                with self.assertRaises(RuntimeError) as caught:
+                    train(cfg)
+            self.assertIn("policy_loss", str(caught.exception))
+            self.assertEqual(
+                (Path(d) / "nan" / "metrics.jsonl").read_text(encoding="utf-8"),
+                "",
+            )
 
     def test_save_and_load_checkpoint(self):
         with _tempdir() as d:

@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import asdict, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -92,6 +94,26 @@ def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
         handle.write(json.dumps(record) + "\n")
 
 
+def _require_finite(metrics: Mapping[str, float], what: str) -> None:
+    """Raise ``RuntimeError`` if any returned metric is NaN or infinite."""
+    non_finite = [
+        f"{name}={value!r}"
+        for name, value in metrics.items()
+        if not math.isfinite(float(value))
+    ]
+    if non_finite:
+        raise RuntimeError(f"non-finite {what}: " + ", ".join(non_finite))
+
+
+def _require_finite_parameters(model: torch.nn.Module) -> None:
+    """Raise ``RuntimeError`` if any model parameter is NaN or infinite."""
+    for name, parameter in model.named_parameters():
+        if not bool(torch.isfinite(parameter).all()):
+            raise RuntimeError(
+                f"non-finite model parameter after PPO update: {name}"
+            )
+
+
 def train(cfg: TrainConfig) -> dict:
     """Run ``cfg.updates`` PPO updates and return the final metrics record.
 
@@ -99,8 +121,10 @@ def train(cfg: TrainConfig) -> dict:
     ``config.json``, ``metrics.jsonl`` (one record per update), ``eval.jsonl``
     (one record per scheduled evaluation) and checkpoints. Sampling uses
     ``model.eval()`` and ``torch.no_grad()``; every ``PPOTrainer.update`` runs
-    with ``model.train()``. ``cfg.init_from`` is loaded with strict
-    ``load_state_dict`` so incompatible weights raise instead of being ignored.
+    with ``model.train()``. Non-finite PPO metrics or model parameters after an
+    update raise ``RuntimeError`` immediately instead of being logged.
+    ``cfg.init_from`` is loaded with strict ``load_state_dict`` so incompatible
+    weights raise instead of being ignored.
     """
     if cfg.updates <= 0:
         raise ValueError(f"updates must be positive, got {cfg.updates}")
@@ -244,6 +268,8 @@ def train(cfg: TrainConfig) -> dict:
             )
             model.train()
             update_metrics = trainer.update(rollout, device)
+            _require_finite(update_metrics, "PPO update metrics")
+            _require_finite_parameters(model)
 
             window_n = len(recent_episodes)
             window_wins = sum(win for win, _ in recent_episodes)
