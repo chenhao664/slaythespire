@@ -5,7 +5,36 @@
   "win_rate": 0.0,
   "wilson_low": 0.0,
   "wilson_high": 0.2775401687666166,
-  "mean_steps": 75.0,
+  "mean_steps": 108.9,
+  "outcomes": {
+    "DEATH": 10
+  },
+  "mean_floor": 11.3,
+  "mean_hp": 0.0,
+  "mean_max_hp": 87.0,
+  "mean_hp_lost": 150.9,
+  "floor_counts": {
+    "6": 1,
+    "7": 2,
+    "11": 3,
+    "14": 2,
+    "16": 2
+  },
+  "act_counts": {
+    "1": 10
+  },
+  "completed_seeds": [
+    273501448267134927,
+    1907464060212343222,
+    3987675440743452634,
+    4798510508311045001,
+    5296256244635706614,
+    5486960989785970154,
+    6313204232252543190,
+    6988411881439471724,
+    7029988775354002293,
+    7689233521576279015
+  ],
   "mode": "checkpoint",
   "checkpoint": "runs\\m3-run\\checkpoint.pt",
   "config": {
@@ -17,7 +46,7 @@
     "num_threads": null,
     "rollout_steps": 128,
     "updates": 50,
-    "minibatch_size": 2048,
+    "minibatch_size": 1024,
     "epochs": 4,
     "lr": 0.0003,
     "gamma": 0.999,

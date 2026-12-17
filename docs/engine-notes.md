@@ -38,6 +38,11 @@ the design. Re-run the script after any engine change and update this file.
 | `schema.schema_hash` | `7e56c7256371a200` |
 | `schema.static_digest` | `7b9c48c0aa9c2aa3` |
 
+`src/ppo_lab/env.py` pins `schema.version == (2, 1)`,
+`schema.schema_hash == "7e56c7256371a200"` and
+`schema.static_digest == "7b9c48c0aa9c2aa3"`; `SpireEnv` raises `RuntimeError`
+on any mismatch. A future engine upgrade must update these constants deliberately.
+
 ## Table lists
 
 - `obs_tables` (20): `scalars`, `cards`, `cards_b`, `hand_dmg`, `monsters`, `powers`,
@@ -153,6 +158,15 @@ All three configs from Global Constraints were constructed as
 
 `alloc_ring(2)` returned 27 tables (20 obs + 7 ring); `mask` therefore has shape
 `(2, 1, 256)` inside the ring for `N=1`.
+
+The probe configs above are raw engine configs (the M3 row omitted
+`neow_ascension`, which is why the first M3 run drew A0/A20 by seed).
+`SpireEnv._engine_config` now sends the full explicit config: all
+gameplay-affecting switches at their measured defaults, `final_act` false for
+combat/act and true for run, `neow_fraction` 0.0 for combat/act and 1.0 for run,
+and `neow_ascension = ascension` for every episode kind. The effective config is
+available as `SpireEnv.engine_config` and is recorded in each run's
+`config.json` under `metadata.engine_config`.
 
 ## Smoke test
 
