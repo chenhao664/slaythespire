@@ -14,6 +14,7 @@ from ppo_lab.featurize import (
     normalize_numeric,
     to_device,
 )
+from ppo_lab.model import PolicyValue
 
 try:
     import sts_env
@@ -193,3 +194,26 @@ class TestFeaturizer(unittest.TestCase):
         obs = {k: v.copy() for k, v in batch.obs.items()}
         obs["bags"][..., col("bags", "p")] = 0
         self.assertFalse(f.encode(obs)["bags"]["valid"].any())
+
+    def test_act_tables_model_forward_backward(self):
+        env = SpireEnv(
+            EnvConfig(
+                num_envs=2, num_threads=1, seed=1, episode="act", ascension=0
+            )
+        )
+        batch = env.reset()
+        f = Featurizer(env.schema, env.action_layout, FeatureSpec(ACT_TABLES))
+        out = f.encode(batch.obs)
+        for name in ("map", "paths", "bags"):
+            self.assertIn(name, out)
+        model = PolicyValue(f)
+        mask = torch.from_numpy(batch.mask)
+        logits, values = model(out, mask)
+        self.assertEqual(tuple(logits.shape), (2, 256))
+        self.assertEqual(tuple(values.shape), (2,))
+        self.assertTrue(torch.isneginf(logits[~mask]).all())
+        self.assertTrue(torch.isfinite(logits[mask]).all())
+        values.square().mean().backward()
+        grads = [p.grad for p in model.parameters() if p.grad is not None]
+        self.assertTrue(grads)
+        self.assertTrue(all(torch.isfinite(g).all() for g in grads))
