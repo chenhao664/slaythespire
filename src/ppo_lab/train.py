@@ -20,6 +20,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import platform
+import subprocess
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import asdict, fields
@@ -94,6 +96,74 @@ def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
         handle.write(json.dumps(record) + "\n")
 
 
+def _git_metadata() -> dict[str, Any]:
+    """Best-effort git commit and dirty flag; ``None`` when unavailable."""
+    try:
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        ).stdout.strip()
+        status = subprocess.run(
+            ["git", "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        ).stdout
+    except Exception:
+        return {"commit": None, "dirty": None}
+    return {"commit": commit or None, "dirty": bool(status.strip())}
+
+
+def _engine_version() -> str | None:
+    """Installed ``self-sts-engine`` distribution version, or ``None``."""
+    try:
+        from importlib import metadata
+
+        return metadata.version("self-sts-engine")
+    except Exception:
+        return None
+
+
+def _run_metadata(
+    cfg: TrainConfig,
+    env: SpireEnv,
+    featurizer: Featurizer,
+    model: PolicyValue,
+    reward_cfg: Any,
+    ppo_cfg: PPOConfig,
+) -> dict[str, Any]:
+    """Identity of the code, engine, schema and effective configuration."""
+    return {
+        "git": _git_metadata(),
+        "engine": {
+            "distribution": "self-sts-engine",
+            "version": _engine_version(),
+        },
+        "schema": {
+            "version": [int(part) for part in env.schema.version],
+            "schema_hash": str(env.schema.schema_hash),
+            "static_digest": str(env.schema.static_digest),
+        },
+        "versions": {
+            "python": platform.python_version(),
+            "torch": torch.__version__,
+            "numpy": np.__version__,
+        },
+        "engine_config": env.engine_config,
+        "train_env_config": asdict(
+            make_env_config(cfg, num_envs=cfg.num_envs, seed=cfg.seed)
+        ),
+        "feature_tables": [table.name for table in featurizer.tables],
+        "model_config": asdict(model.cfg),
+        "reward_config": asdict(reward_cfg),
+        "ppo_config": asdict(ppo_cfg),
+    }
+
+
 def _require_finite(metrics: Mapping[str, float], what: str) -> None:
     """Raise ``RuntimeError`` if any returned metric is NaN or infinite."""
     non_finite = [
@@ -162,8 +232,12 @@ def train(cfg: TrainConfig) -> dict:
 
         run_dir = Path(cfg.run_dir) / cfg.run_name
         run_dir.mkdir(parents=True, exist_ok=True)
+        config_payload = dict(asdict(cfg))
+        config_payload["metadata"] = _run_metadata(
+            cfg, env, featurizer, model, reward_cfg, ppo_cfg
+        )
         (run_dir / "config.json").write_text(
-            json.dumps(asdict(cfg), indent=2) + "\n", encoding="utf-8"
+            json.dumps(config_payload, indent=2) + "\n", encoding="utf-8"
         )
         metrics_path = run_dir / "metrics.jsonl"
         eval_path = run_dir / "eval.jsonl"

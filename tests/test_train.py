@@ -14,9 +14,11 @@ from ppo_lab.config import (
     make_env_config,
     make_feature_spec,
     make_model,
+    make_reward_config,
 )
 from ppo_lab.env import SpireEnv
-from ppo_lab.featurize import Featurizer
+from ppo_lab.featurize import ACT_TABLES, Featurizer
+from ppo_lab.model import ModelConfig
 from ppo_lab.train import (
     _build_parser,
     load_checkpoint,
@@ -131,9 +133,13 @@ class TestTrainSmoke(unittest.TestCase):
             run_dir = Path(d) / "smoke"
             self.assertTrue((run_dir / "config.json").is_file())
             self.assertTrue((run_dir / "metrics.jsonl").is_file())
+            config_data = json.loads(
+                (run_dir / "config.json").read_text(encoding="utf-8")
+            )
+            for name, value in asdict(cfg).items():
+                self.assertEqual(config_data[name], value, name)
             self.assertEqual(
-                json.loads((run_dir / "config.json").read_text(encoding="utf-8")),
-                asdict(cfg),
+                set(config_data), set(asdict(cfg)) | {"metadata"}
             )
             ckpt_path = run_dir / "checkpoint.pt"
             self.assertTrue(ckpt_path.is_file())
@@ -150,6 +156,65 @@ class TestTrainSmoke(unittest.TestCase):
                 self.assertIn(k, record)
             self.assertEqual(metrics["update"], 1)
             self.assertEqual(record, metrics)
+
+    def test_config_metadata(self):
+        with _tempdir() as d:
+            cfg = TrainConfig(
+                run_name="metadata", run_dir=d, seed=0, device="cpu", num_envs=1,
+                rollout_steps=1, updates=1, minibatch_size=1, epochs=1,
+                episode="run", sampler="act1_starter_strong", ascension=5,
+                eval_every=0, save_every=0,
+            )
+            train(cfg)
+            data = json.loads(
+                (Path(d) / "metadata" / "config.json").read_text(encoding="utf-8")
+            )
+            meta = data["metadata"]
+            for key in (
+                "git", "engine", "schema", "versions", "engine_config",
+                "train_env_config", "feature_tables", "model_config",
+                "reward_config", "ppo_config",
+            ):
+                self.assertIn(key, meta)
+            self.assertEqual(set(meta["git"]), {"commit", "dirty"})
+            self.assertTrue(
+                meta["git"]["commit"] is None or isinstance(meta["git"]["commit"], str)
+            )
+            self.assertTrue(
+                meta["git"]["dirty"] is None or isinstance(meta["git"]["dirty"], bool)
+            )
+            self.assertTrue(
+                meta["engine"]["version"] is None
+                or isinstance(meta["engine"]["version"], str)
+            )
+            self.assertEqual(
+                meta["schema"],
+                {
+                    "version": [2, 1],
+                    "schema_hash": "7e56c7256371a200",
+                    "static_digest": "7b9c48c0aa9c2aa3",
+                },
+            )
+            self.assertTrue(meta["versions"]["torch"])
+            self.assertTrue(meta["versions"]["numpy"])
+            sts = meta["engine_config"]["sts"]
+            self.assertEqual(sts["episode"], "run")
+            self.assertEqual(sts["ascension"], 5)
+            self.assertEqual(sts["neow_ascension"], 5)
+            self.assertEqual(sts["neow_fraction"], 1.0)
+            self.assertTrue(sts["final_act"])
+            self.assertIn("decision_cap", meta["engine_config"])
+            self.assertEqual(meta["train_env_config"]["episode"], "run")
+            self.assertEqual(meta["train_env_config"]["ascension"], 5)
+            self.assertEqual(meta["train_env_config"]["num_envs"], 1)
+            self.assertEqual(meta["feature_tables"], list(ACT_TABLES))
+            self.assertEqual(meta["model_config"], asdict(ModelConfig()))
+            self.assertEqual(
+                meta["reward_config"], asdict(make_reward_config(cfg))
+            )
+            self.assertEqual(meta["ppo_config"]["gamma"], cfg.gamma)
+            self.assertEqual(meta["ppo_config"]["lam"], cfg.lam)
+            self.assertEqual(meta["ppo_config"]["minibatch_size"], 1)
 
     def test_train_raises_on_non_finite_update_metric(self):
         from unittest.mock import patch

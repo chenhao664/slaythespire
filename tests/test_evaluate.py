@@ -16,7 +16,13 @@ from ppo_lab.config import (
     make_reward_config,
 )
 from ppo_lab.env import EnvConfig, SpireEnv
-from ppo_lab.evaluate import evaluate_model, evaluate_random, main, wilson_interval
+from ppo_lab.evaluate import (
+    _episode_seed,
+    evaluate_model,
+    evaluate_random,
+    main,
+    wilson_interval,
+)
 from ppo_lab.featurize import ACT_TABLES, COMBAT_TABLES, FeatureSpec, Featurizer
 from ppo_lab.model import ModelConfig, PolicyValue
 
@@ -65,6 +71,16 @@ class TestWilson(unittest.TestCase):
         for wins, n in ((-1, 10), (11, 10), (1, 0), (0, -1)):
             with self.assertRaises(ValueError):
                 wilson_interval(wins, n)
+
+
+class TestEpisodeSeed(unittest.TestCase):
+    def test_seed_halves_are_unsigned_32_bit(self):
+        self.assertEqual(_episode_seed(0, 0), 0)
+        self.assertEqual(_episode_seed(1, 0), 1)
+        self.assertEqual(_episode_seed(0, 1), 1 << 32)
+        # The engine stores the unsigned halves as signed int32 bit patterns.
+        self.assertEqual(_episode_seed(-1, 0), 0xFFFFFFFF)
+        self.assertEqual(_episode_seed(0, -1), 0xFFFFFFFF00000000)
 
 
 class TestConfigFactories(unittest.TestCase):
@@ -153,8 +169,23 @@ class TestEvaluate(unittest.TestCase):
         result = evaluate_random(cfg, episodes=8)
         self.assertGreaterEqual(result["n"], 8)
         self.assertTrue(0.0 <= result["win_rate"] <= 1.0)
-        for k in ("wins", "wilson_low", "wilson_high", "mean_steps"):
+        for k in (
+            "wins", "wilson_low", "wilson_high", "mean_steps", "outcomes",
+            "mean_floor", "mean_hp", "mean_max_hp", "mean_hp_lost",
+            "floor_counts", "act_counts", "completed_seeds",
+        ):
             self.assertIn(k, result)
+        self.assertEqual(sum(result["outcomes"].values()), result["n"])
+        self.assertEqual(sum(result["floor_counts"].values()), result["n"])
+        self.assertEqual(sum(result["act_counts"].values()), result["n"])
+        self.assertEqual(len(result["completed_seeds"]), result["n"])
+        self.assertEqual(
+            result["completed_seeds"], sorted(result["completed_seeds"])
+        )
+        self.assertTrue(all(isinstance(seed, int) for seed in result["completed_seeds"]))
+        self.assertGreaterEqual(result["mean_hp_lost"], 0.0)
+        self.assertGreaterEqual(result["mean_hp"], 0.0)
+        self.assertGreaterEqual(result["mean_max_hp"], result["mean_hp"])
 
     def test_random_cli_writes_out(self):
         with _tempdir() as d:
@@ -206,7 +237,9 @@ class TestEvaluate(unittest.TestCase):
         self.assertTrue(model.training)
         for key in (
             "n", "wins", "win_rate", "wilson_low", "wilson_high",
-            "mean_steps", "episodes",
+            "mean_steps", "episodes", "outcomes", "mean_floor", "mean_hp",
+            "mean_max_hp", "mean_hp_lost", "floor_counts", "act_counts",
+            "completed_seeds",
         ):
             self.assertIn(key, result)
         self.assertGreaterEqual(result["n"], 2)
@@ -217,6 +250,8 @@ class TestEvaluate(unittest.TestCase):
         self.assertTrue(0.0 <= result["wilson_low"] <= result["win_rate"])
         self.assertTrue(result["win_rate"] <= result["wilson_high"] <= 1.0)
         self.assertGreater(result["mean_steps"], 0)
+        self.assertEqual(sum(result["outcomes"].values()), result["n"])
+        self.assertEqual(len(result["completed_seeds"]), result["n"])
         # Evaluation runs under torch.no_grad(): no parameter accumulates grads.
         self.assertTrue(all(p.grad is None for p in model.parameters()))
         model.eval()

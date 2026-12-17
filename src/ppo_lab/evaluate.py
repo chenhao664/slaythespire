@@ -2,8 +2,10 @@
 
 ``evaluate_model`` plays episodes greedily with a trained policy, while
 ``evaluate_random`` picks a uniformly random legal action per row; both report
-win rate with a 95% Wilson interval and the mean number of decisions per
-episode. The CLI runs either evaluation and writes the result as JSON::
+win rate with a 95% Wilson interval, the mean number of decisions per episode,
+the outcome/floor distributions, mean terminal floor/HP and HP lost, and the
+completed episode seeds. The CLI runs either evaluation and writes the result
+as JSON::
 
     python -m ppo_lab.evaluate --random --episode combat \
         --sampler act1_starter_strong --ascension 10 --episodes 200 \
@@ -62,19 +64,59 @@ def wilson_interval(wins: int, n: int, z: float = 1.96) -> tuple[float, float]:
     return low, high
 
 
-def _summary(n: int, wins: int, total_steps: int, episodes: int) -> dict:
+def _episode_seed(seed_lo: int, seed_hi: int) -> int:
+    """Combine the engine's signed 32-bit seed halves into a uint64 seed."""
+    return ((int(seed_hi) & 0xFFFFFFFF) << 32) | (int(seed_lo) & 0xFFFFFFFF)
+
+
+class _EpisodeAccumulator:
+    """Completed-episode counters and the spec-required diagnostics."""
+
+    def __init__(self, outcome_names: list[str]):
+        self.outcome_names = outcome_names
+        self.n = 0
+        self.wins = 0
+        self.total_steps = 0
+        self.total_floor = 0
+        self.total_hp = 0
+        self.total_max_hp = 0
+        self.total_hp_lost = 0.0
+        self.outcomes: dict[str, int] = {}
+        self.floor_counts: dict[int, int] = {}
+        self.act_counts: dict[int, int] = {}
+        self.seeds: list[int] = []
+
+
+def _summary(totals: _EpisodeAccumulator, episodes: int) -> dict:
     """Assemble the common result dict from completed-episode counters."""
+    n = totals.n
     if n <= 0:
         raise RuntimeError("evaluation finished no episodes")
-    low, high = wilson_interval(wins, n)
+    low, high = wilson_interval(totals.wins, n)
     return {
         "episodes": episodes,
         "n": n,
-        "wins": wins,
-        "win_rate": wins / n,
+        "wins": totals.wins,
+        "win_rate": totals.wins / n,
         "wilson_low": low,
         "wilson_high": high,
-        "mean_steps": total_steps / n,
+        "mean_steps": totals.total_steps / n,
+        "outcomes": {
+            name: totals.outcomes[name]
+            for name in totals.outcome_names
+            if name in totals.outcomes
+        },
+        "mean_floor": totals.total_floor / n,
+        "mean_hp": totals.total_hp / n,
+        "mean_max_hp": totals.total_max_hp / n,
+        "mean_hp_lost": totals.total_hp_lost / n,
+        "floor_counts": {
+            str(floor): count for floor, count in sorted(totals.floor_counts.items())
+        },
+        "act_counts": {
+            str(act): count for act, count in sorted(totals.act_counts.items())
+        },
+        "completed_seeds": sorted(totals.seeds),
     }
 
 
@@ -86,17 +128,32 @@ def _check_episodes(episodes: int) -> None:
 def _record_dones(
     step,
     env_steps: np.ndarray,
-    n: int,
-    wins: int,
-    total_steps: int,
-) -> tuple[int, int, int]:
-    """Account completed episodes from an env step and reset their step counts."""
+    env_hp_lost: np.ndarray,
+    totals: _EpisodeAccumulator,
+) -> None:
+    """Account completed episodes from an env step and reset their counters."""
     for env_index in np.flatnonzero(step.terminated | step.truncated):
-        n += 1
-        wins += int(step.ep_stats["win"][env_index])
-        total_steps += int(env_steps[env_index])
+        totals.n += 1
+        totals.wins += int(step.ep_stats["win"][env_index])
+        totals.total_steps += int(env_steps[env_index])
+        totals.total_floor += int(step.ep_stats["floor"][env_index])
+        totals.total_hp += int(step.ep_stats["hp"][env_index])
+        totals.total_max_hp += int(step.ep_stats["max_hp"][env_index])
+        totals.total_hp_lost += float(env_hp_lost[env_index])
+        outcome = totals.outcome_names[int(step.ep_stats["outcome"][env_index])]
+        totals.outcomes[outcome] = totals.outcomes.get(outcome, 0) + 1
+        floor = int(step.ep_stats["floor"][env_index])
+        totals.floor_counts[floor] = totals.floor_counts.get(floor, 0) + 1
+        act = int(step.ep_stats["act"][env_index])
+        totals.act_counts[act] = totals.act_counts.get(act, 0) + 1
+        totals.seeds.append(
+            _episode_seed(
+                step.ep_stats["seed_lo"][env_index],
+                step.ep_stats["seed_hi"][env_index],
+            )
+        )
         env_steps[env_index] = 0
-    return n, wins, total_steps
+        env_hp_lost[env_index] = 0.0
 
 
 def _check_safety_cap(env_steps: np.ndarray) -> None:
@@ -135,22 +192,20 @@ def evaluate_model(
         with torch.no_grad():
             batch = env.reset()
             env_steps = np.zeros(env_cfg.num_envs, dtype=np.int64)
-            n = 0
-            wins = 0
-            total_steps = 0
-            while n < episodes:
+            env_hp_lost = np.zeros(env_cfg.num_envs, dtype=np.float64)
+            totals = _EpisodeAccumulator(list(env.schema.enums["outcome"]))
+            while totals.n < episodes:
                 features = to_device(featurizer.encode(batch.obs), device)
                 mask = torch.as_tensor(batch.mask, dtype=torch.bool, device=device)
                 logits, _ = model(features, mask)
                 actions = greedy_actions(logits, mask).cpu().numpy().astype(np.int32)
                 step = env.step(actions)
                 env_steps += 1
+                env_hp_lost += np.asarray(step.events["hp_lost"], dtype=np.float64)
                 _check_safety_cap(env_steps)
-                n, wins, total_steps = _record_dones(
-                    step, env_steps, n, wins, total_steps
-                )
+                _record_dones(step, env_steps, env_hp_lost, totals)
                 batch = ObsBatch(step.obs, step.mask)
-        return _summary(n, wins, total_steps, episodes)
+        return _summary(totals, episodes)
     finally:
         if env is not None:
             env.close()
@@ -170,22 +225,20 @@ def evaluate_random(env_cfg: EnvConfig, episodes: int) -> dict:
     try:
         batch = env.reset()
         env_steps = np.zeros(env_cfg.num_envs, dtype=np.int64)
-        n = 0
-        wins = 0
-        total_steps = 0
-        while n < episodes:
+        env_hp_lost = np.zeros(env_cfg.num_envs, dtype=np.float64)
+        totals = _EpisodeAccumulator(list(env.schema.enums["outcome"]))
+        while totals.n < episodes:
             actions = np.asarray(
                 [rng.choice(np.flatnonzero(row)) for row in batch.mask],
                 dtype=np.int32,
             )
             step = env.step(actions)
             env_steps += 1
+            env_hp_lost += np.asarray(step.events["hp_lost"], dtype=np.float64)
             _check_safety_cap(env_steps)
-            n, wins, total_steps = _record_dones(
-                step, env_steps, n, wins, total_steps
-            )
+            _record_dones(step, env_steps, env_hp_lost, totals)
             batch = ObsBatch(step.obs, step.mask)
-        return _summary(n, wins, total_steps, episodes)
+        return _summary(totals, episodes)
     finally:
         env.close()
 
