@@ -318,3 +318,240 @@ the last floor before ACT_END and is consistent with dying to the Act 1 boss.
   brief's 2048 because 2048 OOMs on the 8 GiB card at 521 tokens (attempt 1);
   per-update sample count and all other hyperparameters were kept as planned.
   The blind seed 900002 was not evaluated or tuned on.
+
+## M3 — Run PPO training (`m3-run`)
+
+Env configuration: `episode=run`, `sampler=act1_starter_strong`,
+`ascension=0`, `decision_cap=6000`, `turn_cap=200`. `SpireEnv` adds
+`neow_fraction: 1.0` for run episodes, so every episode starts at Neow;
+`final_act` is left at the engine default (on), i.e. a winning run is supposed
+to continue through Act 4 to the Heart. The engine (1.6.0, schema 2.1) accepted
+this config: a 1-update smoke run and the full training run both exited 0.
+Training seed 0, dev evaluation seed 900001; the blind seed 900002 was used
+only in the final blind command below, after training had finished.
+
+The run initializes from `runs/m2-act/checkpoint.pt` (M2 update 50) through
+strict `load_state_dict`. Run and act episodes share `ACT_TABLES` (521
+tokens/env), so the state dict loaded with no shape mismatch; the planned
+"drop `--init-from` and train from scratch" fallback was not needed.
+
+### Commands and timing
+
+The brief's planned command called for 100 updates with `--minibatch-size 2048`.
+The controller's budget ruling capped this run at 50 updates; every other flag
+was kept as in the brief:
+
+```powershell
+.venv\Scripts\python.exe -m ppo_lab.train --run-name m3-run --episode run --sampler act1_starter_strong --ascension 0 --updates 50 --num-envs 8 --rollout-steps 128 --minibatch-size 2048 --epochs 4 --lr 3e-4 --gamma 0.999 --lam 0.95 --eval-every 25 --eval-episodes 10 --eval-envs 4 --eval-seed 900001 --save-every 25 --init-from runs\m2-act\checkpoint.pt --device auto
+```
+
+A 1-update smoke run of the same configuration with `--minibatch-size 1024`
+(run name `m3-smoke`, `--eval-every 0 --save-every 0`, directory deleted
+afterwards) completed in 17.8 s with exit 0 immediately before the main run;
+1024 and 2048 select the same single 1,024-sample minibatch at this rollout
+size. It verified the `run` / `neow_fraction` config and the M2 state-dict
+load. The training run itself ran
+18:39:31–18:49:42 on 2026-12-17: **610.5 s (10m10.5s)** for 50 updates
+including the two training-time evaluations, i.e. **~12.2 s/update** at 1,024
+samples per update. That is 51,200 env decisions, 560 training episodes, and
+~84 env decisions/s. `--device auto` resolved to CUDA; GPU memory was
+~7,945 MiB of 8,188 MiB during training and no OOM occurred.
+
+- **No minibatch/OOM deviation.** With 8 envs × 128 rollout steps an update
+  contains only 1,024 transitions, so a requested `--minibatch-size 2048` is
+  clipped to one 1,024-sample minibatch per epoch (4 gradient steps per update).
+  The 2048 flag therefore does not actually build a 2,048-sample batch and did
+  not trigger the M2 OOM; it was kept verbatim from the brief. Compared with M2
+  (16 envs × 128 steps = 2,048 samples/update, two 1,024 minibatches per
+  epoch), M3 saw half the env decisions and half the gradient steps per update.
+- The 100-update plan was not executed; training stopped at the 50-update cap
+  after the update-50 checkpoint (`runs/m3-run/checkpoint.pt` =
+  `checkpoint_u0050.pt`).
+
+### Training curve summary
+
+Metrics are from `runs/m3-run/metrics.jsonl` (one record per update, 50
+records). `train_win_rate` and `train_mean_steps` are over the last 1,000
+completed episodes under the sampled (on-policy) behaviour policy. Ranges are
+means over the update block.
+
+| updates | train_win_rate | entropy | approx_kl | clip_frac | value_loss | explained_var | train_mean_steps |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1–5 | 0.000 | 0.801 | 0.00312 | 0.031 | 0.00108 | 0.478 | 85.99 |
+| 6–10 | 0.000 | 0.864 | 0.00233 | 0.023 | 0.000208 | 0.731 | 87.32 |
+| 11–15 | 0.000 | 0.858 | 0.00268 | 0.033 | 0.000172 | 0.769 | 89.11 |
+| 16–20 | 0.000 | 0.878 | 0.00180 | 0.021 | 0.000177 | 0.749 | 90.27 |
+| 21–25 | 0.000 | 0.894 | 0.00286 | 0.035 | 0.000191 | 0.746 | 90.69 |
+| 26–30 | 0.000 | 0.957 | 0.000822 | 0.0083 | 0.000157 | 0.730 | 89.94 |
+| 31–35 | 0.000 | 0.952 | 0.00266 | 0.026 | 0.000131 | 0.756 | 88.11 |
+| 36–40 | 0.000 | 0.888 | 0.00138 | 0.014 | 0.000126 | 0.677 | 88.56 |
+| 41–45 | 0.000 | 0.825 | 0.00308 | 0.038 | 0.000202 | 0.618 | 89.74 |
+| 46–50 | 0.000 | 0.794 | 0.00133 | 0.011 | 0.000158 | 0.727 | 90.17 |
+
+- First update: train_win_rate 0.000, entropy 0.780, value_loss 0.00262,
+  explained_variance 0.759, train_mean_steps 84.625. Final recorded (update
+  50): train_win_rate 0.000, entropy 0.813, approx_kl 0.0010, value_loss
+  0.000121, explained_variance 0.773, train_mean_steps 90.40.
+- **No win in training:** `train_wins = 0` after all 560 completed training
+  episodes; `train_win_rate` was 0.000 at every one of the 50 updates.
+  `train_mean_steps` stayed in 84.6–91.7 (window means), i.e. the policy kept
+  dying in Act 1 at about the same point rather than progressing through the
+  run.
+- No non-finite metrics or parameters; `epochs_run` was 4.0 every update (no
+  early KL stop). approx_kl stayed in [0.000331, 0.00763], well under the
+  `max_kl=0.05` threshold; clip_frac stayed in [0.00269, 0.0798]. Entropy rose
+  from 0.780 to a maximum of 1.017 (mid-run exploration bump) and ended at
+  0.813; there was no entropy collapse. Value loss fell from 0.00262 to
+  0.000121; explained variance started at 0.759 and, apart from a minimum of
+  0.197, stayed roughly 0.5–0.83. The PPO diagnostics are as healthy as in M2;
+  the failure is not numerical.
+
+### Periodic training-time evaluation
+
+`runs/m3-run/eval.jsonl` contains two records (eval every 25 updates, greedy,
+10 episodes, 4 envs, seed 900001 at updates 25 and 50):
+
+| update | n | wins | win_rate | Wilson 95% | mean_steps |
+| --- | --- | --- | --- | --- | --- |
+| 25 | 10 | 0 | 0.000 | [0.0000, 0.2775] | 77.00 |
+| 50 | 10 | 0 | 0.000 | [0.0000, 0.2775] | 75.00 |
+
+### Standalone dev evaluation
+
+```powershell
+.venv\Scripts\python.exe -m ppo_lab.evaluate --checkpoint runs\m3-run\checkpoint.pt --episodes 10 --seed 900001 --num-envs 4 --out eval\m3_run_dev.json
+```
+
+Took 4.4 s wall-clock on CUDA. Result (committed as `eval/m3_run_dev.json`),
+identical to the update-50 training-time record as expected for the fixed dev
+panel:
+
+| policy | n | wins | win_rate | Wilson 95% | mean_steps |
+| --- | --- | --- | --- | --- | --- |
+| random (run, dev seed; one-off diagnostic, 50 eps, 8 envs) | 50 | 0 | 0.000 | [0.0000, 0.0714] | 52.580 |
+| M3 checkpoint (update 50) | 10 | 0 | 0.000 | [0.0000, 0.2775] | 75.000 |
+
+The random-run diagnostic (`--random --episode run`, seed 900001, 50 episodes,
+8 envs, kept uncommitted under `.tmp/m3_run_random_dev_diag.json`) also won
+0/50. At these sample sizes the M3 win rate is indistinguishable from random;
+as in M2, the checkpoint does take more decisions per episode (75.0 vs 52.58 on
+the 10-episode panel; 96.44 vs 52.58 on the 50-episode diagnostic), which is
+the only measurable progress.
+
+### Episode completion diagnostics
+
+A one-off greedy diagnostic (uncommitted; mirrors `evaluate_model` on the dev
+seed/config, 50 episodes, 8 envs) recorded `ep_stats["outcome"]`, terminal
+floor and act for the update-25 and update-50 checkpoints:
+
+| checkpoint | n | ACT_END / wins | DEATH | truncated | act | mean_steps |
+| --- | --- | --- | --- | --- | --- | --- |
+| update 25 | 50 | 0 | 50 | 0 | all 1 | 90.34 |
+| update 50 | 50 | 0 | 50 | 0 | all 1 | 96.44 |
+
+Terminal floors at update 25 were 5–16 (16/50 at floor 6, 5/50 at floor 16);
+at update 50 they were 5–16 (12/50 at floor 6, 11/50 at floor 16). No episode
+hit a truncation (`DECISION_CAP` / `TURN_CAP`), no episode ever left Act 1,
+and no episode beat the Act 1 boss (floor 17 / `ACT_END`) — consistent with
+`train_wins = 0`. Compare M2 at update 50: floors 6–17, 21/50 at floor 16 with
+one ACT_END; M3's M2-initialized run policy did not progress beyond that
+bottleneck.
+
+### Diagnostics and notes
+
+- **Negative result, no gate.** M3 has no win-rate gate per the controller
+  ruling; the measured result is 0/10 dev, 0/10 blind, 0/560 training episodes,
+  and the agent never completed a run or left Act 1. This is recorded as a
+  negative result rather than hidden. The M3 acceptance criterion "agent can
+  complete a whole run" was not met.
+- **Where it fails.** All completions in the 50-episode diagnostics were
+  DEATHs in Act 1, with 10–22% of them at floor 16 (the floor before the Act 1
+  boss) and none reaching floor 17. The bottleneck is the same Act 1 boss fight
+  that M2 already failed to learn; switching to run episodes did not change it.
+  Because every run ends in Act 1 without beating the Act 1 boss, the boss
+  reward, all Act 2/3 rewards and the `+1.0` victory are never collected; the
+  policy only ever sees Act 1 floor/elite shaping and the death penalty, so it
+  has no signal to leave Act 1.
+- **Likely causes (consistent with M2).** Sparse terminal win signal against a
+  dense floor/elite/boss shaping that is almost entirely collected inside Act 1;
+  the boss reward (`+0.1`) sits behind a fight the policy cannot win; and M3
+  trained on half the env decisions of M2 (51,200 vs 102,400) in the same 50
+  updates because the brief's run command uses 8 envs instead of 16. Nothing in
+  the PPO diagnostics (KL, clip, entropy, value fit, finite parameters) points
+  to a numerical or optimizer problem; the failure is in exploration/credit
+  assignment at the Act 1 boss.
+- **Budget.** The 50-update cap was hit with ~12.2 s/update; the intended
+  100-update run would have taken ~20 min, so the cap (not wall-clock) ended
+  the run. `train_mean_steps` was flat (~85–92) across the run, which is why
+  stopping at the cap rather than continuing was acceptable under the ruling.
+- **Blind discipline.** Seed 900002 appears only in the three final blind
+  commands below, executed after training and after the dev checkpoint was
+  fixed; it was never used for tuning or selection. Dev seed 900001 was used
+  for the training-time evals, the diagnostics and the standalone dev eval.
+
+### Final blind evaluations
+
+All three blind commands from the brief were run after training finished, with
+the final checkpoints, on 2026-12-17. Timing, from wall-clock: M1 4.2 s
+(200 episodes, 16 envs), M2 8.1 s (50 episodes, 8 envs), M3 4.6 s (10 episodes,
+4 envs).
+
+```powershell
+.venv\Scripts\python.exe -m ppo_lab.evaluate --checkpoint runs\m1-combat\checkpoint.pt --episodes 200 --seed 900002 --num-envs 16 --out eval\blind_m1_combat.json
+.venv\Scripts\python.exe -m ppo_lab.evaluate --checkpoint runs\m2-act\checkpoint.pt --episodes 50 --seed 900002 --num-envs 8 --out eval\blind_m2_act.json
+.venv\Scripts\python.exe -m ppo_lab.evaluate --checkpoint runs\m3-run\checkpoint.pt --episodes 10 --seed 900002 --num-envs 4 --out eval\blind_m3_run.json
+```
+
+Committed results (`eval/blind_m1_combat.json`, `eval/blind_m2_act.json`,
+`eval/blind_m3_run.json`):
+
+| policy | n | wins | win_rate | Wilson 95% | mean_steps |
+| --- | --- | --- | --- | --- | --- |
+| M1 combat (blind) | 201 | 200 | 0.995 | [0.9724, 0.9991] | 11.652 |
+| M2 act (blind) | 50 | 1 | 0.020 | [0.0035, 0.1050] | 107.660 |
+| M3 run (blind) | 10 | 0 | 0.000 | [0.0000, 0.2775] | 79.400 |
+
+- Blind M1/M2 match dev closely (M1 200/201 and 0.995, M2 1/50 and 0.020, same
+  win counts), so the dev panels did not overstate the learned policies.
+  Blind M3 is 0/10: the negative result generalizes, and at n=10 the Wilson
+  interval [0.000, 0.278] still includes any win rate below ~28%.
+
+## Summary — M0 to M3
+
+All rates are greedy evaluation wins / completed episodes with 95% Wilson
+intervals. `n` can exceed the requested episode count because parallel envs
+overshoot. Dev seed 900001, blind seed 900002; M0 random policies pick uniformly
+random legal actions.
+
+| milestone | env config | checkpoint | dev (n, wins, rate, Wilson) | blind (n, wins, rate, Wilson) |
+| --- | --- | --- | --- | --- |
+| M0 random | combat, A10 | — | 200, 111, 0.555, [0.4857, 0.6222] | 200, 107, 0.535, [0.4659, 0.6028] |
+| M1 combat PPO | combat, A10, 32 envs, 25 updates | update 25 | 201, 200, 0.995, [0.9724, 0.9991] | 201, 200, 0.995, [0.9724, 0.9991] |
+| M2 act PPO | act, A0, 16 envs, 50 updates | update 50 | 50, 1, 0.020, [0.0035, 0.1050] | 50, 1, 0.020, [0.0035, 0.1050] |
+| M3 run PPO | run, A0, 8 envs, 50 updates | update 50 | 10, 0, 0.000, [0.0000, 0.2775] | 10, 0, 0.000, [0.0000, 0.2775] |
+
+Training-time dev evaluations (the panels used for selection) and the
+one-off dev diagnostics are in the per-milestone sections above.
+
+### Overall verdict and remaining problems
+
+- The stack (schema-driven entity featurizer, entity transformer with pointer
+  action head, masked categorical PPO with GAE and truncation bootstrap, dense
+  run shaping, evaluation with Wilson intervals) works and is numerically
+  stable through the executed runs at all three episode granularities
+  (29 updates for M1, 50 each for M2/M3). On combat
+  it learns a near-perfect policy (M1); on act and run it learns to progress
+  further than random (longer episodes, higher terminal floors) but does not
+  learn to win, and its win rates are indistinguishable from random at the
+  sample sizes tested (M2 and M3). M2 and M3 show the same bottleneck: the
+  Act 1 boss fight, and the sparse win signal behind it.
+- The remaining work is credit assignment/exploration at the boss, not the
+  featurizer/model/PPO machinery: e.g. more updates (the 50-update cap was a
+  budget choice, not a plateau proven by the curve), larger sample counts,
+  curriculum/self-play-style warm starts that reach the boss more often, reward
+  reshaping aimed at boss progress, or longer gamma/GAE tuning. Any such change
+  should keep the dev/blind seed split and re-evaluate on the same panels.
+- M3 did not change the engine or the model/feature architecture; the only
+  deviations from the brief's command were the 50-update cap (controller
+  ruling), and the extra dev-only diagnostics (50-episode floor/outcome
+  diagnostic and the random-run diagnostic) used for this report.
